@@ -1,0 +1,7 @@
+.env
+out/
+node_modules/
+.DS_Store
+# internal working docs, not part of the published tool
+docs/
+prd-longform-video-factory.md
