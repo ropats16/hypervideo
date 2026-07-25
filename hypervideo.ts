@@ -87,6 +87,14 @@ const BEATS_OVERRIDE = optValues["--beats"] ? parseInt(optValues["--beats"]!, 10
 const VIDEO_MODEL = optValues["--model"] ?? DEFAULT_VIDEO_MODEL;
 // "4K" and "4k" both land on the RES_TIERS key; the API is sent the same string.
 const RESOLUTION = (optValues["--resolution"] ?? DEFAULT_RESOLUTION).toLowerCase();
+// --ref is repeatable, so it can't ride the single-value optValues map.
+const REFS: string[] = [];
+argv.forEach((a, i) => {
+  if (a !== "--ref") return;
+  if (argv[i + 1] && !argv[i + 1].startsWith("--")) REFS.push(argv[i + 1]);
+  consumed.add(i);
+  consumed.add(i + 1);
+});
 const NO_TEXT = flags.has("--no-text");
 const WANT_VO = flags.has("--vo");
 const WANT_CAPTIONS = flags.has("--captions");
@@ -104,6 +112,8 @@ if (!description) {
   --music         mood music bed ducked under the VO (Google Lyria, ~$0.04)
   --model slug    video model (default ${DEFAULT_VIDEO_MODEL})
   --resolution R  ${Object.keys(RES_TIERS).join(" / ")} (default ${DEFAULT_RESOLUTION}) — cost scales with pixel count
+  --ref path|url  reference image for product/character/style consistency;
+                  repeat for multiple. Local files are inlined; images only.
   --beats N       override beat count (debug)
   --force-budget  allow estimates above the $${MAX_BUDGET_USD.toFixed(2)} cap`);
   process.exit(1);
@@ -340,7 +350,7 @@ async function runJudge(brief: any, drafts: any[]) {
 Council drafts:
 ${drafts.map((d) => `--- ${d.persona} ---\n${JSON.stringify(d.draft).slice(0, 8000)}`).join("\n")}
 
-Merge into the single best beat sheet: keep the retention draft's hook energy, the sales draft's persuasion and CTA, the cinematic draft's shot craft. Return ONLY JSON {"beats":[{"title":"...","visual":"...","vo":"..."}]} with EXACTLY ${n} beats.${NO_TEXT ? ` CRITICAL: visuals must contain absolutely NO text of any kind — no signs, banners, posters, title cards, captions, logos, or readable screens. Never ask for words to appear on screen. If a laptop/phone appears, describe it at an oblique angle, out of focus, or as a soft glow so no UI text is visible. Anything the ad needs to SAY goes in the "vo" line instead.` : ""} Each "visual" must be a self-contained 40-80 word text-to-video prompt (subject, setting, camera, lighting, motion) with NO references to other beats ("same as before" is forbidden). Repeat the exact same main-character and visual-style descriptor phrases verbatim in every beat so clips generated independently stay consistent. No markdown.`;
+Merge into the single best beat sheet: keep the retention draft's hook energy, the sales draft's persuasion and CTA, the cinematic draft's shot craft. Return ONLY JSON {"beats":[{"title":"...","visual":"...","vo":"..."}]} with EXACTLY ${n} beats.${NO_TEXT ? ` CRITICAL: visuals must contain absolutely NO text of any kind — no signs, banners, posters, title cards, captions, logos, or readable screens. Never ask for words to appear on screen. If a laptop/phone appears, describe it at an oblique angle, out of focus, or as a soft glow so no UI text is visible. Anything the ad needs to SAY goes in the "vo" line instead.` : ""}${REFS.length ? ` The user supplied ${REFS.length} reference image(s), attached to every clip request. Each "visual" MUST anchor its subject to them — say "the same <subject> from the reference image" and name the attributes to preserve (exact shape, colour, markings, logo placement, facial features). Describe the new setting, camera and motion around that fixed subject; never redescribe the subject's appearance in a way that could contradict the reference.` : ""} Each "visual" must be a self-contained 40-80 word text-to-video prompt (subject, setting, camera, lighting, motion) with NO references to other beats ("same as before" is forbidden). Repeat the exact same main-character and visual-style descriptor phrases verbatim in every beat so clips generated independently stay consistent. No markdown.`;
 
   let merged = await parseJsonWithRepair(await chat(JUDGE_MODEL, "You are the writer's-room judge. JSON only.", judgeUser, "judge", n), "judge merge");
   let beats: any[] = merged?.beats;
@@ -377,13 +387,56 @@ Merge into the single best beat sheet: keep the retention draft's hook energy, t
 // Per-second models price via duration_seconds* skus; token models (seedance)
 // via video_tokens — estimated with the ByteDance formula w*h*fps*sec/1024 @24fps.
 // Upper bound always uses the priciest sku so displayed >= actual first-attempt cost.
+// ---------- reference images ----------
+// input_references is image-only across every model OpenRouter exposes; the sole
+// model taking video input is alibaba/wan-2.7, and only via a `videos` passthrough.
+// Reject video paths outright rather than silently sending something else.
+const REF_IMAGE_MIME: Record<string, string> = {
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif",
+};
+const REF_VIDEO_EXT = ["mp4", "mov", "webm", "avi", "mkv", "m4v", "gif"];
+const MAX_REF_BYTES = 8 * 1024 * 1024;
+
+type RefPart = { type: "image_url"; image_url: { url: string } };
+
+// Built once and reused for every beat — same references on all beats is what
+// makes independently-generated clips share a product/character.
+let REF_PARTS: RefPart[] = [];
+
+function buildRefs(): RefPart[] {
+  return REFS.map((ref) => {
+    if (/^https?:\/\//i.test(ref)) return { type: "image_url" as const, image_url: { url: ref } };
+    const ext = ref.split(".").pop()?.toLowerCase() ?? "";
+    if (ext !== "gif" && REF_VIDEO_EXT.includes(ext)) {
+      throw new Fail(
+        `--ref "${ref}" is a video. Reference inputs are image-only on every OpenRouter video model except alibaba/wan-2.7 — extract a frame first:\n  ffmpeg -i "${ref}" -vf "select=eq(n\\,0)" -vframes 1 ref.png`,
+      );
+    }
+    const mime = REF_IMAGE_MIME[ext];
+    if (!mime) throw new Fail(`--ref "${ref}" has unsupported type ".${ext}" — use ${Object.keys(REF_IMAGE_MIME).join(", ")} or an https URL`);
+    if (!existsSync(ref)) throw new Fail(`--ref "${ref}" not found`);
+    const buf = readFileSync(ref);
+    if (buf.byteLength > MAX_REF_BYTES) {
+      throw new Fail(`--ref "${ref}" is ${(buf.byteLength / 1e6).toFixed(1)}MB — inlined references must stay under ${MAX_REF_BYTES / 1e6}MB. Downscale it or host it and pass the URL.`);
+    }
+    return { type: "image_url" as const, image_url: { url: `data:${mime};base64,${buf.toString("base64")}` } };
+  });
+}
+
 type ModelMeta = {
   perSec?: number;
   perToken?: number;
   resolutions?: string[];
   aspects?: string[];
   passthrough: string[];
+  refs?: boolean;
 };
+
+// No dedicated capability field exists for input_references — OpenRouter's own
+// cookbook says to confirm from the model description. This cleanly separates
+// reference-capable models (seedance 2.0/fast, wan, happyhorse, hailuo, grok)
+// from frame-only ones (kling, veo, sora, seedance-1.5-pro).
+const supportsRefs = (desc: string) => /reference/i.test(desc);
 
 // One call serves three jobs: pricing basis, capability validation (so we fail
 // before spending on a resolution/aspect the model will reject), and the
@@ -397,6 +450,7 @@ async function fetchModelMeta(): Promise<ModelMeta> {
       resolutions: m?.supported_resolutions ?? undefined,
       aspects: m?.supported_aspect_ratios ?? undefined,
       passthrough: m?.allowed_passthrough_parameters ?? [],
+      refs: m ? supportsRefs(String(m.description ?? "")) : undefined,
     };
     const tok = ["video_tokens", "video_tokens_without_audio"].map((k) => parseFloat(skus[k])).filter((x) => x > 0);
     if (tok.length) return { ...base, perToken: Math.max(...tok) };
@@ -427,6 +481,14 @@ async function preflightModel(aspect: string): Promise<void> {
   }
   if (aspects?.length && !aspects.includes(aspect)) {
     throw new Fail(`${VIDEO_MODEL} does not support ${aspect} — supported: ${aspects.join(", ")}`);
+  }
+  if (REFS.length) {
+    if (MODEL_META.refs === false) {
+      throw new Fail(`${VIDEO_MODEL} does not accept reference images — use bytedance/seedance-2.0 (default), seedance-2.0-fast, alibaba/wan-2.7, or minimax/hailuo-2.3`);
+    }
+    REF_PARTS = buildRefs(); // throws on a video/oversized/missing ref, before any spend
+    const inlined = REF_PARTS.filter((r) => r.image_url.url.startsWith("data:")).length;
+    log(`refs: ${REF_PARTS.length} reference image(s), ${inlined} inlined as data URIs`);
   }
   log(`model: ${VIDEO_MODEL} @ ${API_RESOLUTION} ${aspect} (passthrough: ${MODEL_META.passthrough.join(", ") || "none"})`);
 }
@@ -463,13 +525,25 @@ async function generateClipReal(beat: any, total: number, aspect: string): Promi
       NO_TEXT && attempt === 0 && MODEL_META.passthrough.includes("negative_prompt")
         ? { provider: { negative_prompt: "text, words, letters, writing, signage, signs, banners, posters, title cards, captions, subtitles, watermarks, logos, readable screens, user interface" } }
         : {};
+    // Refs ride every attempt — they are the point of the run, so unlike
+    // negative_prompt they are never dropped on retry.
+    const refs = REF_PARTS.length ? { input_references: REF_PARTS } : {};
     const res = await orFetch("/videos", {
       method: "POST",
-      body: JSON.stringify({ model: VIDEO_MODEL, prompt: beat.visual, duration: beat.seconds, aspect_ratio: aspect, resolution: API_RESOLUTION, generate_audio: false, ...noText }),
+      body: JSON.stringify({ model: VIDEO_MODEL, prompt: beat.visual, duration: beat.seconds, aspect_ratio: aspect, resolution: API_RESOLUTION, generate_audio: false, ...refs, ...noText }),
     });
     if (res.status !== 202 && !res.ok) {
+      const detail = (await res.text()).slice(0, 500);
       log(`${tag} submit failed: HTTP ${res.status}${attempt === 0 ? " — retry 1/1" : ""}`);
-      logRaw(`${tag} submit response: ${(await res.text()).slice(0, 500)}`);
+      logRaw(`${tag} submit response: ${detail}`);
+      // Data URIs are undocumented — OpenRouter's guide only shows https URLs.
+      // If that is what broke, say so plainly instead of burning the retry.
+      const inlined = REF_PARTS.some((r) => r.image_url.url.startsWith("data:"));
+      if (inlined && res.status === 400) {
+        throw new Fail(
+          `${tag} rejected an inlined --ref image (HTTP 400). This provider appears to require publicly reachable https URLs for references — host the image and pass the URL instead.\n  detail: ${detail}`,
+        );
+      }
       if (attempt === 1) throw new Fail(`${tag} failed to submit after retry`);
       continue;
     }
