@@ -11,11 +11,11 @@ A single-file Bun CLI that runs the whole pipeline a video team would:
 1. **Clarifying questions** — an LLM turns your description into 3–4 quick questions (duration, aspect ratio, tone, audience); Enter accepts smart defaults
 2. **Prompt council** — three LLM personas draft the script in parallel (a retention/hook engineer, a direct-response salesperson, a cinematic story editor), each on a different model
 3. **Judge merge** — a stronger model merges the drafts into a beat sheet of 10–15s shots, repeating character/style descriptors verbatim so independently generated clips stay consistent
-4. **Clip factory** — each beat generates in parallel via [OpenRouter's video API](https://openrouter.ai/docs/guides/overview/multimodal/video-generation) (default: Kling v3.0 Standard), with polling, one retry, and a hard cost gate
+4. **Clip factory** — each beat generates in parallel via [OpenRouter's video API](https://openrouter.ai/docs/guides/overview/multimodal/video-generation) (default: Seedance 2.0 at 720p 9:16), with polling, one retry, and a hard cost gate
 5. **Stitch** — ffmpeg normalizes every clip (codec/fps/resolution) and concatenates
 6. **Finishing (optional)** — narrated voiceover from the script (`--vo`), correctly-spelled burned captions and an end banner (`--captions`, `--banner`), and a mood-music bed ducked under the narration (`--music`)
 
-A finished 30s ad costs about **$2.65** in API spend and takes ~5 minutes. Everything runs through one `OPENROUTER_API_KEY` — video, LLMs, voice (OpenAI gpt-audio), and music (Google Lyria).
+A finished 30s ad costs about **$4.65** in API spend at the default 720p and takes ~5 minutes. Everything runs through one `OPENROUTER_API_KEY` — video, LLMs, voice (OpenAI gpt-audio), and music (Google Lyria).
 
 ## Requirements
 
@@ -39,7 +39,20 @@ Every run writes to `out/<slug>/`: `brief.json`, the three council drafts, `beat
 
 ## Money safety
 
-Real runs print a per-beat cost estimate **before anything is spent** and require a `y` confirm. Estimates use the model's priciest published rate (fetched live from OpenRouter, token-formula-aware for ByteDance models) so displayed ≥ actual. Runs estimated over **$3.00** are blocked unless you pass `--force-budget`. Actual billed cost (`usage.cost`) is reported in the summary. `--mock` renders labeled placeholder clips locally so the whole pipeline — including finishing — is testable for pennies.
+Real runs print a per-beat cost estimate **before anything is spent** and require a `y` confirm. Estimates use the model's priciest published rate (fetched live from OpenRouter, token-formula-aware for ByteDance models) so displayed ≥ actual. Runs estimated over **$6.00** are blocked unless you pass `--force-budget`. Actual billed cost (`usage.cost`) is reported in the summary. `--mock` renders labeled placeholder clips locally so the whole pipeline — including finishing — is testable for pennies.
+
+Token-priced models (Seedance) bill on pixel volume — `(w × h × 24 × sec) / 1024` tokens — so **cost scales linearly with resolution**, and the estimate is computed from the exact dimensions the run will request. A 30s Seedance 2.0 ad:
+
+| `--resolution` | 9:16 size | 30s cost |
+|---|---|---|
+| `480p` | 480×854 | $2.02 |
+| `720p` *(default)* | 720×1280 | $4.54 |
+| `1080p` | 1080×1920 | $10.21 |
+| `4k` | 2160×3840 | $40.82 |
+
+There is no upscale endpoint on OpenRouter — higher resolution means regenerating at full price. Generating at 1080p and upscaling locally (`ffmpeg -vf scale=…:flags=lanczos`) is usually the better trade than a $40 4K run.
+
+Before the council runs, the requested resolution and aspect ratio are checked against the model's live `supported_resolutions` / `supported_aspect_ratios`, so an unsupported combination fails immediately instead of after the LLM spend.
 
 ## Flags
 
@@ -51,9 +64,10 @@ Real runs print a per-beat cost estimate **before anything is spent** and requir
 | `--captions` | burn each VO line as a caption, correctly spelled, timed to its beat |
 | `--banner "a\|b\|c"` | end-card overlay, up to 3 lines (title / subtitle / details) |
 | `--music` | instrumental bed generated to match your stated tone, sidechain-ducked under the VO |
-| `--model <slug>` | any OpenRouter video model (e.g. `bytedance/seedance-1-5-pro` for 3× cheaper drafts) |
+| `--model <slug>` | any OpenRouter video model (e.g. `bytedance/seedance-1-5-pro` for cheaper drafts) |
+| `--resolution <r>` | `480p` / `720p` / `1080p` / `4k` (default `720p`) — validated against the model, drives the cost estimate |
 | `--beats N` | override beat count (debug) |
-| `--force-budget` | allow estimates above the $3 cap |
+| `--force-budget` | allow estimates above the $6 cap |
 
 ## Use as an agent skill
 
@@ -71,7 +85,8 @@ Then ask your agent: *"use hypervideo to make a 30s ad for X"*. The skill docume
 - **Generate text-free, composite text in post.** Video models hallucinate lettering ("Colbaratiing wtth Argerts"); typography is deterministic. `--no-text` + `--captions`/`--banner` is the intended pairing.
 - **Consistency** comes from repeating exact character/style descriptor phrases across every beat prompt — no image chaining yet. Kling/Seedance support first/last-frame control if you want to add it.
 - Music beds are ~30s Lyria clips, looped for longer videos.
-- Per-model constraints (durations, aspect ratios) come from `GET /api/v1/videos/models`; the default model supports 3–15s clips at 720p in 16:9 / 9:16 / 1:1.
+- Per-model constraints (durations, resolutions, aspect ratios, passthrough params) come from `GET /api/v1/videos/models`; the default model supports 4–15s clips at 480p–4K across seven aspect ratios.
+- `--no-text` sends a `negative_prompt` passthrough only on models whose live allowlist accepts it (Kling does; Seedance's is `watermark`/`req_key`). Elsewhere it steers via the prompt alone, which is weaker — pair with `--captions`.
 - `HVD_FAKE_LLM=1` serves canned council/judge output for offline pipeline testing.
 
 ## License

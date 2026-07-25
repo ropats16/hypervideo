@@ -27,7 +27,7 @@ Rules:
 - **Never confirm spend on your own initiative.** Relay the estimate (printed as "total upper bound: $X") to the user first unless they have already authorized a budget in this conversation. Answer `n` to abort — it exits cleanly, nothing spent.
 - Put every factual detail (dates, prices, names) into the description string — the script council uses them, and with `--vo` they are spoken.
 - Default recipe for ads: `--no-text --vo --captions --music` plus a `--banner` with the key facts. Video models cannot spell; typography must come from the caption/banner overlays.
-- 30s ≈ $2.55 + ~$0.10 finishing; runs over $3 estimate need `--force-budget`.
+- 30s ≈ $4.54 + ~$0.10 finishing at the default 720p; runs over $6 estimate need `--force-budget`. Cost scales with pixel count: 480p $2.02, 720p $4.54, 1080p $10.21, 4K $40.82 per 30s. Use `--resolution 480p` for drafts.
 - `--mock` runs the entire pipeline with placeholder clips for ~$0.10 (LLM+audio only) — use it to preview the script and finishing before real spend.
 - Wall time for a real 30s run is ~5 minutes (clip generation polls). Run it in the background.
 
@@ -37,4 +37,6 @@ Rules:
 
 ## Model choice
 
-`--model` accepts any OpenRouter video model. Defaults to `kwaivgi/kling-v3.0-std` (best adherence/price). `bytedance/seedance-1-5-pro` is ~3× cheaper for draft passes; `bytedance/seedance-2.0` is the cinematic splurge. The cost gate reprices automatically, including token-priced models.
+`--model` accepts any OpenRouter video model. Defaults to `bytedance/seedance-2.0` at `--resolution 720p` in 9:16 — strongest character/style consistency and the only tier that accepts reference images. `bytedance/seedance-2.0-fast` is ~20% cheaper; `bytedance/seedance-1-5-pro` is far cheaper for draft passes; `kwaivgi/kling-v3.0-std` is 720p-only but supports the `negative_prompt` passthrough that sharpens `--no-text`.
+
+The cost gate reprices automatically from the live `/videos/models` pricing SKUs, including the token formula for ByteDance models, and validates the requested resolution/aspect against the model before any spend. There is no upscale API — a higher resolution regenerates at full price.

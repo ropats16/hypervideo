@@ -12,12 +12,26 @@ import { mkdirSync, appendFileSync, existsSync, readFileSync } from "node:fs";
 const OR = "https://openrouter.ai/api/v1";
 const COUNCIL_MODEL = "moonshotai/kimi-k3"; // question generation + persona fallback
 const JUDGE_MODEL = "anthropic/claude-sonnet-4.5";
-const DEFAULT_VIDEO_MODEL = "kwaivgi/kling-v3.0-std";
+const DEFAULT_VIDEO_MODEL = "bytedance/seedance-2.0";
+const DEFAULT_RESOLUTION = "720p";
+const DEFAULT_ASPECT = "9:16";
 const FALLBACK_RATE_UPPER = 0.126; // $/s, kling audio-on sku — conservative upper bound
-const MAX_BUDGET_USD = 3.0;
+const MAX_BUDGET_USD = 6.0; // a 30s 720p seedance-2.0 run is ~$4.54; leaves retry headroom
 const POLL_MS = 15_000;
 const CLIP_TIMEOUT_MS = 15 * 60_000;
-const RES: Record<string, [number, number]> = { "16:9": [1280, 720], "9:16": [720, 1280], "1:1": [720, 720] };
+
+// [w,h] per aspect ratio at each resolution tier. Token-billed models (seedance)
+// price linearly in pixel count, so these dims ARE the cost estimate — they must
+// stay in sync with the `resolution` we actually send, or the gate under-quotes.
+const RES_TIERS: Record<string, Record<string, [number, number]>> = {
+  "480p": { "16:9": [854, 480], "9:16": [480, 854], "1:1": [480, 480] },
+  "720p": { "16:9": [1280, 720], "9:16": [720, 1280], "1:1": [720, 720] },
+  "1080p": { "16:9": [1920, 1080], "9:16": [1080, 1920], "1:1": [1080, 1080] },
+  "4k": { "16:9": [3840, 2160], "9:16": [2160, 3840], "1:1": [2160, 2160] },
+};
+const ASPECTS = Object.keys(RES_TIERS[DEFAULT_RESOLUTION]);
+const dims = (aspect: string, resolution: string): [number, number] =>
+  RES_TIERS[resolution]?.[aspect] ?? RES_TIERS[DEFAULT_RESOLUTION][DEFAULT_ASPECT];
 const BOX_COLORS = ["#1d4ed8", "#b45309", "#166a2b", "#9f1239", "#6d28d9", "#0e7490", "#92400e", "#334155"];
 
 // This ffmpeg build has no drawtext/freetype — mock labels are rendered as PNG
@@ -65,12 +79,14 @@ const flags = new Set(argv.filter((a) => a.startsWith("--")));
 const positional = argv.filter((a) => !a.startsWith("--"));
 const MOCK = flags.has("--mock");
 const FORCE_BUDGET = flags.has("--force-budget");
-const valueOpts = ["--beats", "--model", "--banner"];
+const valueOpts = ["--beats", "--model", "--banner", "--resolution"];
 const consumed = new Set<number>();
 const optValues: Record<string, string | undefined> = {};
 argv.forEach((a, i) => { if (valueOpts.includes(a)) { optValues[a] = argv[i + 1]; consumed.add(i); consumed.add(i + 1); } });
 const BEATS_OVERRIDE = optValues["--beats"] ? parseInt(optValues["--beats"]!, 10) || undefined : undefined;
 const VIDEO_MODEL = optValues["--model"] ?? DEFAULT_VIDEO_MODEL;
+// "4K" and "4k" both land on the RES_TIERS key; the API is sent the same string.
+const RESOLUTION = (optValues["--resolution"] ?? DEFAULT_RESOLUTION).toLowerCase();
 const NO_TEXT = flags.has("--no-text");
 const WANT_VO = flags.has("--vo");
 const WANT_CAPTIONS = flags.has("--captions");
@@ -87,8 +103,14 @@ if (!description) {
   --banner "a|b|c"  end-card overlay, up to 3 lines (implies --captions)
   --music         mood music bed ducked under the VO (Google Lyria, ~$0.04)
   --model slug    video model (default ${DEFAULT_VIDEO_MODEL})
+  --resolution R  ${Object.keys(RES_TIERS).join(" / ")} (default ${DEFAULT_RESOLUTION}) — cost scales with pixel count
   --beats N       override beat count (debug)
   --force-budget  allow estimates above the $${MAX_BUDGET_USD.toFixed(2)} cap`);
+  process.exit(1);
+}
+
+if (!RES_TIERS[RESOLUTION]) {
+  console.error(`unknown --resolution "${RESOLUTION}" — expected one of: ${Object.keys(RES_TIERS).join(", ")}`);
   process.exit(1);
 }
 
@@ -204,7 +226,7 @@ function planBeats(total: number, override?: number): number[] {
 // ---------- step 2: clarifying questions → brief ----------
 const FALLBACK_QUESTIONS = [
   { key: "duration", question: "Target duration in seconds?", default: "60" },
-  { key: "aspect_ratio", question: "Aspect ratio (16:9 / 9:16 / 1:1)?", default: "16:9" },
+  { key: "aspect_ratio", question: "Aspect ratio (16:9 / 9:16 / 1:1)?", default: DEFAULT_ASPECT },
   { key: "tone", question: "Tone / vibe?", default: "energetic, premium" },
   { key: "audience", question: "Target audience?", default: "general consumers" },
 ];
@@ -270,11 +292,11 @@ async function buildBrief() {
     duration = parseInt(await ask("Duration must be a number of seconds", "60"), 10) || 60;
   }
   duration = Math.min(Math.max(duration, 3), 120);
-  const aspectRatio = RES[answers.aspect_ratio] ? answers.aspect_ratio : "16:9";
+  const aspectRatio = ASPECTS.includes(answers.aspect_ratio) ? answers.aspect_ratio : DEFAULT_ASPECT;
   const beatDurations = planBeats(duration, BEATS_OVERRIDE);
-  const brief = { description, ...answers, duration, aspectRatio, beatDurations, beatCount: beatDurations.length };
+  const brief = { description, ...answers, duration, aspectRatio, resolution: RESOLUTION, beatDurations, beatCount: beatDurations.length };
   await Bun.write(`${runDir}/brief.json`, JSON.stringify(brief, null, 2));
-  log(`brief locked: ${duration}s, ${aspectRatio}, ${brief.beatCount} beats (${beatDurations.join("+")}s) → brief.json`);
+  log(`brief locked: ${duration}s, ${aspectRatio} @ ${RESOLUTION}, ${brief.beatCount} beats (${beatDurations.join("+")}s) → brief.json`);
   return brief;
 }
 
@@ -345,7 +367,7 @@ Merge into the single best beat sheet: keep the retention draft's hook energy, t
     if (!beat.visual) throw new Fail(`judge beat ${beat.id} has empty visual prompt`);
     return beat;
   });
-  const script = { duration: cursor, aspect_ratio: brief.aspectRatio, model: VIDEO_MODEL, beats: finalBeats };
+  const script = { duration: cursor, aspect_ratio: brief.aspectRatio, resolution: RESOLUTION, model: VIDEO_MODEL, beats: finalBeats };
   await Bun.write(`${runDir}/beats.json`, JSON.stringify(script, null, 2));
   log(`judge: beat sheet locked — ${finalBeats.length} beats, ${cursor}s total → beats.json`);
   return script;
@@ -355,28 +377,69 @@ Merge into the single best beat sheet: keep the retention draft's hook energy, t
 // Per-second models price via duration_seconds* skus; token models (seedance)
 // via video_tokens — estimated with the ByteDance formula w*h*fps*sec/1024 @24fps.
 // Upper bound always uses the priciest sku so displayed >= actual first-attempt cost.
-async function fetchPricing(): Promise<{ perSec?: number; perToken?: number }> {
+type ModelMeta = {
+  perSec?: number;
+  perToken?: number;
+  resolutions?: string[];
+  aspects?: string[];
+  passthrough: string[];
+};
+
+// One call serves three jobs: pricing basis, capability validation (so we fail
+// before spending on a resolution/aspect the model will reject), and the
+// passthrough allowlist (negative_prompt is kling-only; seedance 400s on it).
+async function fetchModelMeta(): Promise<ModelMeta> {
   try {
     const res = await orFetch("/videos/models");
     const m = (((await res.json()) as any).data ?? []).find((x: any) => x.id === VIDEO_MODEL);
     const skus = m?.pricing_skus ?? {};
+    const base: ModelMeta = {
+      resolutions: m?.supported_resolutions ?? undefined,
+      aspects: m?.supported_aspect_ratios ?? undefined,
+      passthrough: m?.allowed_passthrough_parameters ?? [],
+    };
     const tok = ["video_tokens", "video_tokens_without_audio"].map((k) => parseFloat(skus[k])).filter((x) => x > 0);
-    if (tok.length) return { perToken: Math.max(...tok) };
+    if (tok.length) return { ...base, perToken: Math.max(...tok) };
     const sec = Object.entries(skus).filter(([k]) => k.includes("duration_seconds")).map(([, v]) => parseFloat(v as string)).filter((x) => x > 0);
-    if (sec.length) return { perSec: Math.max(...sec) };
+    if (sec.length) return { ...base, perSec: Math.max(...sec) };
+    return base;
   } catch {}
-  return { perSec: FALLBACK_RATE_UPPER };
+  return { perSec: FALLBACK_RATE_UPPER, passthrough: [] };
+}
+
+// Cached so generateClipReal can consult the passthrough allowlist without refetching.
+let MODEL_META: ModelMeta = { passthrough: [] };
+// The API echoes its own casing ("4K", not "4k") — send back exactly what it lists.
+let API_RESOLUTION = RESOLUTION;
+
+// Fail before any spend if the model can't do the requested resolution/aspect.
+// Silent on an unreachable models endpoint — the estimate falls back to the
+// conservative per-second rate rather than blocking the run.
+async function preflightModel(aspect: string): Promise<void> {
+  MODEL_META = await fetchModelMeta();
+  const { resolutions, aspects } = MODEL_META;
+  if (resolutions?.length) {
+    const match = resolutions.find((r) => r.toLowerCase() === RESOLUTION);
+    if (!match) {
+      throw new Fail(`${VIDEO_MODEL} does not support ${RESOLUTION} — supported: ${resolutions.join(", ")}`);
+    }
+    API_RESOLUTION = match;
+  }
+  if (aspects?.length && !aspects.includes(aspect)) {
+    throw new Fail(`${VIDEO_MODEL} does not support ${aspect} — supported: ${aspects.join(", ")}`);
+  }
+  log(`model: ${VIDEO_MODEL} @ ${API_RESOLUTION} ${aspect} (passthrough: ${MODEL_META.passthrough.join(", ") || "none"})`);
 }
 
 async function costGate(script: any): Promise<void> {
-  const pricing = await fetchPricing();
-  const [w, h] = RES[script.aspect_ratio];
+  const pricing = MODEL_META;
+  const [w, h] = dims(script.aspect_ratio, script.resolution);
   const beatCost = (s: number) => (pricing.perToken ? ((w * h * 24 * s) / 1024) * pricing.perToken : s * (pricing.perSec ?? FALLBACK_RATE_UPPER));
   const lines = script.beats.map((b: any) => `  beat ${b.id}: ${b.seconds}s = $${beatCost(b.seconds).toFixed(2)}`);
   const total = script.beats.reduce((sum: number, b: any) => sum + beatCost(b.seconds), 0);
   const worstRetry = Math.max(...script.beats.map((b: any) => beatCost(b.seconds)));
   const basis = pricing.perToken ? `token-priced, est. at 24fps ${w}x${h}` : `$${(pricing.perSec ?? FALLBACK_RATE_UPPER).toFixed(3)}/s upper bound`;
-  console.log(`\nCost estimate — ${VIDEO_MODEL}, audio off (${basis}):\n${lines.join("\n")}\n  total upper bound: $${total.toFixed(2)}\n  (a failed clip is resubmitted once — each retry can add up to $${worstRetry.toFixed(2)})\n`);
+  console.log(`\nCost estimate — ${VIDEO_MODEL} @ ${script.resolution} ${script.aspect_ratio} (${w}x${h}), audio off (${basis}):\n${lines.join("\n")}\n  total upper bound: $${total.toFixed(2)}\n  (a failed clip is resubmitted once — each retry can add up to $${worstRetry.toFixed(2)})\n`);
   if (total > MAX_BUDGET_USD && !FORCE_BUDGET) {
     throw new Fail(`estimate $${total.toFixed(2)} exceeds the $${MAX_BUDGET_USD.toFixed(2)} cap — lower the duration or pass --force-budget`);
   }
@@ -393,11 +456,16 @@ async function generateClipReal(beat: any, total: number, aspect: string): Promi
   const tag = `beat ${beat.id}/${total}`;
   const out = `${clipsDir}/beat-${String(beat.id).padStart(2, "0")}.mp4`;
   for (let attempt = 0; attempt <= 1; attempt++) {
-    // negative_prompt rides the kling passthrough; dropped on retry in case the shape 400s
-    const noText = NO_TEXT && attempt === 0 ? { provider: { negative_prompt: "text, words, letters, writing, signage, signs, banners, posters, title cards, captions, subtitles, watermarks, logos, readable screens, user interface" } } : {};
+    // negative_prompt is a per-model passthrough (kling yes, seedance no — its
+    // allowlist is watermark/req_key). Sending it where unsupported 400s the job,
+    // so gate on the live allowlist; elsewhere --no-text rides the prompt alone.
+    const noText =
+      NO_TEXT && attempt === 0 && MODEL_META.passthrough.includes("negative_prompt")
+        ? { provider: { negative_prompt: "text, words, letters, writing, signage, signs, banners, posters, title cards, captions, subtitles, watermarks, logos, readable screens, user interface" } }
+        : {};
     const res = await orFetch("/videos", {
       method: "POST",
-      body: JSON.stringify({ model: VIDEO_MODEL, prompt: beat.visual, duration: beat.seconds, aspect_ratio: aspect, generate_audio: false, ...noText }),
+      body: JSON.stringify({ model: VIDEO_MODEL, prompt: beat.visual, duration: beat.seconds, aspect_ratio: aspect, resolution: API_RESOLUTION, generate_audio: false, ...noText }),
     });
     if (res.status !== 202 && !res.ok) {
       log(`${tag} submit failed: HTTP ${res.status}${attempt === 0 ? " — retry 1/1" : ""}`);
@@ -437,7 +505,7 @@ async function generateClipReal(beat: any, total: number, aspect: string): Promi
 }
 
 async function generateClipMock(beat: any, total: number, aspect: string): Promise<string> {
-  const [w, h] = RES[aspect];
+  const [w, h] = dims(aspect, RESOLUTION);
   const nn = String(beat.id).padStart(2, "0");
   const out = `${clipsDir}/beat-${nn}.mp4`;
   const label = `${clipsDir}/beat-${nn}.png`;
@@ -457,7 +525,7 @@ async function generateClipMock(beat: any, total: number, aspect: string): Promi
 
 // ---------- step 5: stitcher ----------
 async function stitch(script: any, clipPaths: string[]): Promise<string> {
-  const [w, h] = RES[script.aspect_ratio];
+  const [w, h] = dims(script.aspect_ratio, script.resolution);
   const normPaths: string[] = [];
   for (const [i, clip] of clipPaths.entries()) {
     const norm = clip.replace(/\.mp4$/, ".norm.mp4");
@@ -593,7 +661,7 @@ print("ok")
 `;
 
 async function addCaptions(script: any, videoIn: string, hasAudio: boolean): Promise<string> {
-  const [w, h] = RES[script.aspect_ratio];
+  const [w, h] = dims(script.aspect_ratio, script.resolution);
   const spec: any = {
     w, h,
     captions: script.beats.filter((b: any) => b.vo).map((b: any) => ({ text: b.vo, out: `${runDir}/cap-${b.id}.png` })),
@@ -665,6 +733,7 @@ async function addMusic(script: any, brief: any, videoIn: string, hasVO: boolean
 try {
   log(`hypervideo start${MOCK ? " (MOCK — $0 video spend)" : ""}: "${description}"`);
   const brief = await buildBrief();
+  await preflightModel(brief.aspectRatio); // capability check before any council spend
   const drafts = await runCouncil(brief);
   const script = await runJudge(brief, drafts);
 
