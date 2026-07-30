@@ -10,7 +10,7 @@ A single-file Bun CLI that runs the whole pipeline a video team would:
 
 1. **Clarifying questions** — an LLM turns your description into 3–4 quick questions (duration, aspect ratio, tone, audience); Enter accepts smart defaults
 2. **Prompt council** — three LLM personas draft the script in parallel (a retention/hook engineer, a direct-response salesperson, a cinematic story editor), each on a different model
-3. **Judge merge** — a stronger model merges the drafts into a beat sheet of 10–15s shots, repeating character/style descriptors verbatim so independently generated clips stay consistent
+3. **Judge merge** — a stronger model merges the drafts into a beat sheet of 10–15s shots, each visual written to a fixed grammar (style · subject and motion arc · camera move · lighting · colour palette · ends-on), repeating character/style descriptors verbatim so independently generated clips stay consistent
 4. **Clip factory** — each beat generates in parallel via [OpenRouter's video API](https://openrouter.ai/docs/guides/overview/multimodal/video-generation) (default: Seedance 2.0 at 720p 9:16), with polling, one retry, and a hard cost gate
 5. **Stitch** — ffmpeg normalizes every clip (codec/fps/resolution) and concatenates
 6. **Finishing (optional)** — narrated voiceover from the script (`--vo`), correctly-spelled burned captions and an end banner (`--captions`, `--banner`), and a mood-music bed ducked under the narration (`--music`)
@@ -44,10 +44,27 @@ All three council drafts and the merged beat sheet are printed to the terminal a
 Shots are generated independently and in parallel, so nothing inherently ties them to *your* product or character. `--ref` fixes that — the images ride along with every clip request as `input_references`, and the judge is instructed to anchor each beat's visual to them rather than redescribing the subject.
 
 ```sh
-./hypervideo "30s ad for my protein coffee" \
-  --ref ./can-front.png --ref ./can-angle.jpg --ref ./brand-mood.png \
+./hypervideo "10s stop-motion teaser for Oatish oat milk, miniature diorama world" \
+  --ref theme=./diorama-set.jpg \
+  --ref product=./carton-oat.png \
+  --ref product=./carton-choc.png \
+  --ref mascot=./cow-2d.png \
   --no-text --vo --captions --music
 ```
+
+**Labels give each reference a role.** `--ref mascot=./cow.png` marks that image as the character. The label is parsed only when the text before the first `=` is a bare word, so `--ref "https://…?q=x&s=10"` stays a URL rather than being split on its query string.
+
+**A vision pass reads them before the script is written.** The API has no per-reference role field — `input_references` is a flat, unlabelled array, and the only thing that assigns roles is the prompt text. So each run captions the references first and hands the council and judge a roster:
+
+```
+Reference images (attached to every clip request — the model sees them):
+  - the chartreuse OATISH oat milk carton (product): matte carton, oat-sprig
+    illustration on chartreuse, serif OATISH wordmark upper-left…
+  - the flat hand-drawn 2D cow mascot (character): black line art on white,
+    uneven marker weight, blue-checked shorts, no shading…
+```
+
+The council then writes about your actual products instead of generic ones, and the judge is told to point at them by those exact noun phrases — descriptively, never by number, since "reference image 3" means nothing to the model. Captions are saved to `refs.json`, and the assembled council/judge prompts are written to `run.log` for debugging.
 
 - **Images only.** `input_references` is image-only on every OpenRouter video model; the sole model taking video input is `alibaba/wan-2.7`, via a separate `videos` passthrough. Passing a video path errors with the ffmpeg one-liner to extract a frame.
 - **Local files are inlined** as base64 data URIs (under 8MB each), so no hosting is required. `https://` URLs are passed through untouched. OpenRouter documents URLs only — if a provider rejects an inlined image, the error says so explicitly and tells you to host it, rather than silently retrying.
@@ -83,7 +100,7 @@ Before the council runs, the requested resolution and aspect ratio are checked a
 | `--music` | instrumental bed generated to match your stated tone, sidechain-ducked under the VO |
 | `--model <slug>` | any OpenRouter video model (e.g. `bytedance/seedance-1-5-pro` for cheaper drafts) |
 | `--resolution <r>` | `480p` / `720p` / `1080p` / `4k` (default `720p`) — validated against the model, drives the cost estimate |
-| `--ref <path\|url>` | reference image for product/character/style consistency; repeat for multiple |
+| `--ref [label=]<path\|url>` | reference image for product/character/style consistency; repeat for multiple, optional role label |
 | `--beats N` | override beat count (debug) |
 | `--force-budget` | allow estimates above the $6 cap |
 

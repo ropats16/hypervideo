@@ -88,12 +88,19 @@ const VIDEO_MODEL = optValues["--model"] ?? DEFAULT_VIDEO_MODEL;
 // "4K" and "4k" both land on the RES_TIERS key; the API is sent the same string.
 const RESOLUTION = (optValues["--resolution"] ?? DEFAULT_RESOLUTION).toLowerCase();
 // --ref is repeatable, so it can't ride the single-value optValues map.
-const REFS: string[] = [];
+// Accepts "path" or "label=path". Only a bare word before the first '=' counts
+// as a label, so query strings (…?q=tbn:X&s=10) stay part of the URL.
+type RefSpec = { label?: string; src: string };
+const REFS: RefSpec[] = [];
 argv.forEach((a, i) => {
   if (a !== "--ref") return;
-  if (argv[i + 1] && !argv[i + 1].startsWith("--")) REFS.push(argv[i + 1]);
+  const v = argv[i + 1];
   consumed.add(i);
   consumed.add(i + 1);
+  if (!v || v.startsWith("--")) return;
+  const eq = v.indexOf("=");
+  const head = eq > 0 ? v.slice(0, eq) : "";
+  REFS.push(/^[a-zA-Z][\w-]*$/.test(head) ? { label: head, src: v.slice(eq + 1) } : { src: v });
 });
 const NO_TEXT = flags.has("--no-text");
 const WANT_VO = flags.has("--vo");
@@ -112,8 +119,10 @@ if (!description) {
   --music         mood music bed ducked under the VO (Google Lyria, ~$0.04)
   --model slug    video model (default ${DEFAULT_VIDEO_MODEL})
   --resolution R  ${Object.keys(RES_TIERS).join(" / ")} (default ${DEFAULT_RESOLUTION}) — cost scales with pixel count
-  --ref path|url  reference image for product/character/style consistency;
-                  repeat for multiple. Local files are inlined; images only.
+  --ref [label=]path|url
+                  reference image for product/character/style consistency;
+                  repeat for multiple. Optional label names its role, e.g.
+                  --ref mascot=./cow.png. Local files inlined; images only.
   --beats N       override beat count (debug)
   --force-budget  allow estimates above the $${MAX_BUDGET_USD.toFixed(2)} cap`);
   process.exit(1);
@@ -202,6 +211,28 @@ async function chat(model: string, system: string, user: string, fakeKind?: stri
   const data: any = await res.json();
   const content = data.choices?.[0]?.message?.content;
   if (!content) throw new Fail(`LLM call returned no content (${model})`);
+  return content;
+}
+
+// Multimodal sibling of chat() — /chat/completions accepts an array content
+// with image_url parts. Unlike the /videos endpoint, base64 data URIs are a
+// documented, first-class input here, so local ref files work without hosting.
+async function chatVision(model: string, system: string, user: string, imageUrls: string[]): Promise<string> {
+  const res = await orFetch("/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: [{ type: "text", text: user }, ...imageUrls.map((url) => ({ type: "image_url", image_url: { url } }))] },
+      ],
+      max_tokens: 2000,
+    }),
+  });
+  if (!res.ok) throw new Fail(`vision call failed (${model}): HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+  const data: any = await res.json();
+  const content = data.choices?.[0]?.message?.content;
+  if (!content) throw new Fail(`vision call returned no content (${model})`);
   return content;
 }
 
@@ -362,9 +393,10 @@ async function runCouncil(brief: any) {
 - Description: ${brief.description}
 - Duration: ${brief.duration}s in exactly ${n} beats (${beatSpec})
 - Tone: ${brief.tone} · Audience: ${brief.audience} · Aspect: ${brief.aspectRatio}
-
+${REF_BRIEF ? `\n${REF_BRIEF}\nBuild the ad around these exact things — name them in your visuals using the noun phrases above.\n` : ""}
 Draft a beat sheet. Return ONLY JSON: {"beats":[{"title":"...","visual":"...","vo":"..."}]} with exactly ${n} beats. "visual" is a concrete text-to-video prompt (subject, setting, camera, lighting, motion). "vo" is a one-line voiceover. No markdown.`;
 
+  logRaw(`council prompt:\n${userMsg}`);
   const settled = await Promise.allSettled(
     PERSONAS.map(async (p) => {
       const raw = await chat((p as any).model ?? COUNCIL_MODEL, p.system + " Respond with JSON only.", userMsg, "council", n);
@@ -385,12 +417,15 @@ async function runJudge(brief: any, drafts: any[]) {
   const n = brief.beatCount;
   log(`judge: merging ${drafts.length} drafts (${JUDGE_MODEL})`);
   const judgeUser = `Brief: ${JSON.stringify({ description: brief.description, duration: brief.duration, tone: brief.tone, audience: brief.audience, beatDurations: brief.beatDurations })}
-
+${REF_BRIEF ? `\n${REF_BRIEF}\n` : ""}
 Council drafts:
 ${drafts.map((d) => `--- ${d.persona} ---\n${JSON.stringify(d.draft).slice(0, 8000)}`).join("\n")}
 
-Merge into the single best beat sheet: keep the retention draft's hook energy, the sales draft's persuasion and CTA, the cinematic draft's shot craft. Return ONLY JSON {"beats":[{"title":"...","visual":"...","vo":"..."}]} with EXACTLY ${n} beats.${NO_TEXT ? ` CRITICAL: visuals must contain absolutely NO text of any kind — no signs, banners, posters, title cards, captions, logos, or readable screens. Never ask for words to appear on screen. If a laptop/phone appears, describe it at an oblique angle, out of focus, or as a soft glow so no UI text is visible. Anything the ad needs to SAY goes in the "vo" line instead.` : ""}${REFS.length ? ` The user supplied ${REFS.length} reference image(s), attached to every clip request. Each "visual" MUST anchor its subject to them — say "the same <subject> from the reference image" and name the attributes to preserve (exact shape, colour, markings, logo placement, facial features). Describe the new setting, camera and motion around that fixed subject; never redescribe the subject's appearance in a way that could contradict the reference.` : ""} Each "visual" must be a self-contained 40-80 word text-to-video prompt (subject, setting, camera, lighting, motion) with NO references to other beats ("same as before" is forbidden). Repeat the exact same main-character and visual-style descriptor phrases verbatim in every beat so clips generated independently stay consistent. No markdown.`;
+Merge into the single best beat sheet: keep the retention draft's hook energy, the sales draft's persuasion and CTA, the cinematic draft's shot craft. Return ONLY JSON {"beats":[{"title":"...","visual":"...","vo":"..."}]} with EXACTLY ${n} beats.${NO_TEXT ? ` CRITICAL: visuals must contain absolutely NO text of any kind — no signs, banners, posters, title cards, captions, logos, or readable screens. Never ask for words to appear on screen. If a laptop/phone appears, describe it at an oblique angle, out of focus, or as a soft glow so no UI text is visible. Anything the ad needs to SAY goes in the "vo" line instead.` : ""}${REF_BRIEF ? ` The reference images listed above are attached to every clip request, so the model can SEE them. Each "visual" MUST point at them by their exact noun phrase ("the flat hand-drawn 2D cow mascot from the reference images") and state which attributes to hold (colour, label artwork, linework, proportions). Describe the new setting, camera and motion AROUND those fixed subjects — never redescribe their appearance in words that could contradict the reference. Refer to them descriptively, never by number ("reference image 3" means nothing to the model).` : ""} Each "visual" must be a self-contained 60-100 word text-to-video prompt with NO references to other beats ("same as before" is forbidden), covering these slots in this order:
+  Style/genre · Subject and its motion arc across the clip · Camera (a specific move: locked-off, slow push-in, orbit, whip-pan) · Lighting and mood · Colour palette (name the actual colours) · Ends on (the final frame this beat should settle to)
+Repeat the exact same main-character and visual-style descriptor phrases verbatim in every beat so clips generated independently stay consistent. No markdown.`;
 
+  logRaw(`judge prompt:\n${judgeUser}`);
   let merged = await parseJsonWithRepair(await chat(JUDGE_MODEL, "You are the writer's-room judge. JSON only.", judgeUser, "judge", n), "judge merge");
   let beats: any[] = merged?.beats;
   if (!Array.isArray(beats) || Math.abs(beats.length - n) > 1) {
@@ -444,22 +479,60 @@ type RefPart = { type: "image_url"; image_url: { url: string } };
 let REF_PARTS: RefPart[] = [];
 
 function buildRefs(): RefPart[] {
-  return REFS.map((ref) => {
-    if (/^https?:\/\//i.test(ref)) return { type: "image_url" as const, image_url: { url: ref } };
-    const ext = ref.split(".").pop()?.toLowerCase() ?? "";
+  return REFS.map(({ src }) => {
+    if (/^https?:\/\//i.test(src)) return { type: "image_url" as const, image_url: { url: src } };
+    const ext = src.split(".").pop()?.toLowerCase() ?? "";
     if (ext !== "gif" && REF_VIDEO_EXT.includes(ext)) {
       throw new Fail(
-        `--ref "${ref}" is a video. Reference inputs are image-only on every OpenRouter video model except alibaba/wan-2.7 — extract a frame first:\n  ffmpeg -i "${ref}" -vf "select=eq(n\\,0)" -vframes 1 ref.png`,
+        `--ref "${src}" is a video. Reference inputs are image-only on every OpenRouter video model except alibaba/wan-2.7 — extract a frame first:\n  ffmpeg -i "${src}" -vf "select=eq(n\\,0)" -vframes 1 ref.png`,
       );
     }
     const mime = REF_IMAGE_MIME[ext];
-    if (!mime) throw new Fail(`--ref "${ref}" has unsupported type ".${ext}" — use ${Object.keys(REF_IMAGE_MIME).join(", ")} or an https URL`);
-    if (!existsSync(ref)) throw new Fail(`--ref "${ref}" not found`);
-    const buf = readFileSync(ref);
+    if (!mime) throw new Fail(`--ref "${src}" has unsupported type ".${ext}" — use ${Object.keys(REF_IMAGE_MIME).join(", ")} or an https URL`);
+    if (!existsSync(src)) throw new Fail(`--ref "${src}" not found`);
+    const buf = readFileSync(src);
     if (buf.byteLength > MAX_REF_BYTES) {
-      throw new Fail(`--ref "${ref}" is ${(buf.byteLength / 1e6).toFixed(1)}MB — inlined references must stay under ${MAX_REF_BYTES / 1e6}MB. Downscale it or host it and pass the URL.`);
+      throw new Fail(`--ref "${src}" is ${(buf.byteLength / 1e6).toFixed(1)}MB — inlined references must stay under ${MAX_REF_BYTES / 1e6}MB. Downscale it or host it and pass the URL.`);
     }
     return { type: "image_url" as const, image_url: { url: `data:${mime};base64,${buf.toString("base64")}` } };
+  });
+}
+
+// The council and judge are text-only, so without this they write blind about
+// whatever the user typed rather than what is actually in the reference images.
+// One vision pass turns each ref into a descriptor the writers can name.
+let REF_BRIEF = ""; // roster block spliced into the council + judge prompts
+
+async function describeRefs(): Promise<void> {
+  if (!REF_PARTS.length) return;
+  const roster = REFS.map((r, i) => `${i + 1}. ${r.label ? `[${r.label}] ` : ""}${r.src.slice(0, 80)}`).join("\n");
+  log(`refs: describing ${REF_PARTS.length} image(s) (${JUDGE_MODEL})`);
+  const raw = FAKE_LLM
+    ? JSON.stringify({ refs: REFS.map((r, i) => ({ name: `[offline] ${r.label ?? `reference ${i + 1}`}`, role: r.label ?? "product", detail: "offline placeholder description — identity-critical colours, artwork layout and proportions would appear here." })) })
+    : await chatVision(
+    JUDGE_MODEL,
+    "You are a art-director's eye for a video production. Describe reference images factually and compactly. JSON only.",
+    `These ${REF_PARTS.length} reference images are attached to every clip of an AI-generated video ad, in this order:
+${roster}
+
+For each image IN ORDER return an entry with:
+- "name": a short noun phrase a writer can reuse verbatim to point at this exact thing (e.g. "the chartreuse OATISH oat milk carton", "the flat hand-drawn 2D cow mascot"). Honour the user's label where given.
+- "role": one of product | character | style | setting | logo — what this image contributes.
+- "detail": 25-45 words of the identity-critical specifics — exact colours, materials, label/artwork layout, linework, proportions, finish. What MUST stay identical for this to still read as the same thing.
+
+Return ONLY JSON: {"refs":[{"name":"...","role":"...","detail":"..."}]}. No markdown.`,
+    REF_PARTS.map((p) => p.image_url.url),
+  );
+  const parsed = await parseJsonWithRepair(raw, "ref descriptions");
+  const items: any[] = Array.isArray(parsed?.refs) ? parsed.refs : [];
+  if (!items.length) throw new Fail("vision pass returned no reference descriptions — see run.log");
+  await Bun.write(`${runDir}/refs.json`, JSON.stringify(items, null, 2));
+  REF_BRIEF = `Reference images (attached to every clip request — the model sees them):
+${items.map((r, i) => `  - ${r.name}${r.role ? ` (${r.role})` : ""}: ${r.detail}`).join("\n")}`;
+  console.log(`\n──── reference images ────\n`);
+  items.forEach((r: any) => {
+    console.log(`  ${r.name}${r.role ? `  ·  ${r.role}` : ""}`);
+    console.log(`     ${wrapText(String(r.detail ?? ""), "     ")}\n`);
   });
 }
 
@@ -848,6 +921,7 @@ try {
   log(`hypervideo start${MOCK ? " (MOCK — $0 video spend)" : ""}: "${description}"`);
   const brief = await buildBrief();
   await preflightModel(brief.aspectRatio); // capability check before any council spend
+  await describeRefs(); // vision pass so the council writes about the real refs
   const drafts = await runCouncil(brief);
   const script = await runJudge(brief, drafts);
 
