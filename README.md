@@ -71,6 +71,30 @@ The council then writes about your actual products instead of generic ones, and 
 - **Model support is checked before spend.** Reference-capable today: `bytedance/seedance-2.0` (default) and `-fast`, `alibaba/wan-2.7` / `wan-2.6`, `alibaba/happyhorse-1.x`, `minimax/hailuo-2.3`, `x-ai/grok-imagine-video`. Frame-only models (Kling, Veo, Sora, Seedance 1.5 Pro) fail immediately with the list of alternatives.
 - **Fewer is usually better.** Start with the smallest set that holds consistency — one clean product shot often beats five mixed angles.
 
+## Soundtrack: native vs separate
+
+Clips are generated silent by default and audio is rebuilt in post — a TTS voiceover (`--vo`) and a Lyria music bed (`--music`). That gives you full control: edit a `vo` line in `beats.json` and re-run finishing, and captions always match the narration exactly.
+
+`--audio native` switches the soundtrack source: the video model scores its own clips.
+
+| | `--music` (default path) | `--audio native` |
+|---|---|---|
+| Source | Lyria bed generated from your stated tone | the video model, per clip |
+| Sync | none — it can't know what's on screen | foley locked to on-screen events |
+| Control | regenerate the bed alone, cheaply | re-roll the whole clip to change it |
+| Cost | ~$0.04 | **free on Seedance 2.0**, 2× on Seedance 1.5 Pro |
+
+Pick `native` when sound must hit the action — a pour, an impact, a stop-motion pop. Pick `--music` when you want a controllable bed under narration. **They are mutually exclusive**; passing both is an error rather than one silently overwriting the other.
+
+```sh
+# foley synced to the action, with narration mixed on top
+./hypervideo "10s stop-motion teaser…" --audio native --vo --captions
+```
+
+`--audio native` composes with `--vo`: the model's audio is kept and sidechain-ducked under the narration, rather than discarded. When native audio is on, the judge is also told to end each visual with an `Audio:` clause specifying diegetic sound — and, if `--vo` is also set, to ask only for foley/ambience so the two don't talk over each other.
+
+Audio is validated against the model's live `generate_audio` field before any spend, and the cost estimate reprices for the mode: models with an explicit `without_audio` SKU are quoted at that rate when audio is off (Seedance 1.5 Pro drops from $1.56 to $0.78 per 30s). Models without one, like Kling, keep the conservative priciest-SKU quote.
+
 ## Money safety
 
 Real runs print a per-beat cost estimate **before anything is spent** and require a `y` confirm. Estimates use the model's priciest published rate (fetched live from OpenRouter, token-formula-aware for ByteDance models) so displayed ≥ actual. Runs estimated over **$6.00** are blocked unless you pass `--force-budget`. Actual billed cost (`usage.cost`) is reported in the summary. `--mock` renders labeled placeholder clips locally so the whole pipeline — including finishing — is testable for pennies.
@@ -98,6 +122,7 @@ Before the council runs, the requested resolution and aspect ratio are checked a
 | `--captions` | burn each VO line as a caption, correctly spelled, timed to its beat |
 | `--banner "a\|b\|c"` | end-card overlay, up to 3 lines (title / subtitle / details) |
 | `--music` | instrumental bed generated to match your stated tone, sidechain-ducked under the VO |
+| `--audio <mode>` | soundtrack source: `off` (default) or `native` — let the video model score its own clips. Conflicts with `--music` |
 | `--model <slug>` | any OpenRouter video model (e.g. `bytedance/seedance-1-5-pro` for cheaper drafts) |
 | `--resolution <r>` | `480p` / `720p` / `1080p` / `4k` (default `720p`) — validated against the model, drives the cost estimate |
 | `--ref [label=]<path\|url>` | reference image for product/character/style consistency; repeat for multiple, optional role label |
