@@ -685,13 +685,15 @@ function moderationHint(err: string): string {
   ];
   if (/audio|music|copyright/i.test(err) && AUDIO_NATIVE) {
     lines.push(
-      "  The audio filter trips on named music genres. Edit the `Audio:` clause in beats.json to ask",
-      "  only for foley (clinks, pours, whooshes) with no melody/genre/tempo, or drop --audio native",
-      "  and use --music for the bed instead.",
+      "  This filter checks the *generated* audio, so it can only fire with --audio native — with audio",
+      "  off no track exists to screen. Asking for scored music ('summer pop with a bouncy bassline')",
+      "  makes the model synthesise a melody, which is what gets matched. Edit the `Audio:` clause in",
+      "  beats.json to foley only (clinks, pours, whooshes — no genre/tempo/melody), or drop",
+      "  --audio native and use --music, where Lyria makes the bed and never meets this filter.",
     );
   }
-  if (/sensitive|video/i.test(err)) {
-    lines.push("  The video filter trips on real brands and logos — try fewer --ref images, or a plainer product shot.");
+  if (/sensitive/i.test(err)) {
+    lines.push("  The video filter fires on the rendered frames, not the request — re-running is the first thing to try.");
   }
   return lines.join("\n");
 }
