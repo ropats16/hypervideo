@@ -37,6 +37,21 @@ cp .env.example .env    # paste your OpenRouter key
 
 Every run writes to `out/<slug>/`: `brief.json`, the three council drafts, `beats.json`, raw + normalized clips, and each finishing stage (`final.mp4` → `final-vo.mp4` → `final-captioned.mp4` → `final-music.mp4`).
 
+## Reference images
+
+Shots are generated independently and in parallel, so nothing inherently ties them to *your* product or character. `--ref` fixes that — the images ride along with every clip request as `input_references`, and the judge is instructed to anchor each beat's visual to them rather than redescribing the subject.
+
+```sh
+./hypervideo "30s ad for my protein coffee" \
+  --ref ./can-front.png --ref ./can-angle.jpg --ref ./brand-mood.png \
+  --no-text --vo --captions --music
+```
+
+- **Images only.** `input_references` is image-only on every OpenRouter video model; the sole model taking video input is `alibaba/wan-2.7`, via a separate `videos` passthrough. Passing a video path errors with the ffmpeg one-liner to extract a frame.
+- **Local files are inlined** as base64 data URIs (under 8MB each), so no hosting is required. `https://` URLs are passed through untouched. OpenRouter documents URLs only — if a provider rejects an inlined image, the error says so explicitly and tells you to host it, rather than silently retrying.
+- **Model support is checked before spend.** Reference-capable today: `bytedance/seedance-2.0` (default) and `-fast`, `alibaba/wan-2.7` / `wan-2.6`, `alibaba/happyhorse-1.x`, `minimax/hailuo-2.3`, `x-ai/grok-imagine-video`. Frame-only models (Kling, Veo, Sora, Seedance 1.5 Pro) fail immediately with the list of alternatives.
+- **Fewer is usually better.** Start with the smallest set that holds consistency — one clean product shot often beats five mixed angles.
+
 ## Money safety
 
 Real runs print a per-beat cost estimate **before anything is spent** and require a `y` confirm. Estimates use the model's priciest published rate (fetched live from OpenRouter, token-formula-aware for ByteDance models) so displayed ≥ actual. Runs estimated over **$6.00** are blocked unless you pass `--force-budget`. Actual billed cost (`usage.cost`) is reported in the summary. `--mock` renders labeled placeholder clips locally so the whole pipeline — including finishing — is testable for pennies.
@@ -66,6 +81,7 @@ Before the council runs, the requested resolution and aspect ratio are checked a
 | `--music` | instrumental bed generated to match your stated tone, sidechain-ducked under the VO |
 | `--model <slug>` | any OpenRouter video model (e.g. `bytedance/seedance-1-5-pro` for cheaper drafts) |
 | `--resolution <r>` | `480p` / `720p` / `1080p` / `4k` (default `720p`) — validated against the model, drives the cost estimate |
+| `--ref <path\|url>` | reference image for product/character/style consistency; repeat for multiple |
 | `--beats N` | override beat count (debug) |
 | `--force-budget` | allow estimates above the $6 cap |
 
@@ -83,7 +99,7 @@ Then ask your agent: *"use hypervideo to make a 30s ad for X"*. The skill docume
 ## Design notes & known limits
 
 - **Generate text-free, composite text in post.** Video models hallucinate lettering ("Colbaratiing wtth Argerts"); typography is deterministic. `--no-text` + `--captions`/`--banner` is the intended pairing.
-- **Consistency** comes from repeating exact character/style descriptor phrases across every beat prompt — no image chaining yet. Kling/Seedance support first/last-frame control if you want to add it.
+- **Consistency** comes from two things: reference images (`--ref`, see below) and repeating exact character/style descriptor phrases across every beat prompt. Without refs, only the second applies.
 - Music beds are ~30s Lyria clips, looped for longer videos.
 - Per-model constraints (durations, resolutions, aspect ratios, passthrough params) come from `GET /api/v1/videos/models`; the default model supports 4–15s clips at 480p–4K across seven aspect ratios.
 - `--no-text` sends a `negative_prompt` passthrough only on models whose live allowlist accepts it (Kling does; Seedance's is `watermark`/`req_key`). Elsewhere it steers via the prompt alone, which is weaker — pair with `--captions`.
