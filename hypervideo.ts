@@ -79,7 +79,7 @@ const flags = new Set(argv.filter((a) => a.startsWith("--")));
 const positional = argv.filter((a) => !a.startsWith("--"));
 const MOCK = flags.has("--mock");
 const FORCE_BUDGET = flags.has("--force-budget");
-const valueOpts = ["--beats", "--model", "--banner", "--resolution"];
+const valueOpts = ["--beats", "--model", "--banner", "--resolution", "--audio"];
 const consumed = new Set<number>();
 const optValues: Record<string, string | undefined> = {};
 argv.forEach((a, i) => { if (valueOpts.includes(a)) { optValues[a] = argv[i + 1]; consumed.add(i); consumed.add(i + 1); } });
@@ -106,6 +106,11 @@ const NO_TEXT = flags.has("--no-text");
 const WANT_VO = flags.has("--vo");
 const WANT_CAPTIONS = flags.has("--captions");
 const WANT_MUSIC = flags.has("--music");
+// Soundtrack source. "native" lets the video model score its own clips — the
+// only way to get foley locked to on-screen events, since a post-hoc bed can't
+// know when the ice drops. "off" keeps clips silent and post owns all audio.
+const AUDIO_MODE = (optValues["--audio"] ?? "off").toLowerCase();
+const AUDIO_NATIVE = AUDIO_MODE === "native";
 const BANNER = optValues["--banner"]; // "Title|Subtitle|Details" end card, needs --captions
 const description = argv.filter((a, i) => !a.startsWith("--") && !consumed.has(i)).join(" ").trim();
 
@@ -117,6 +122,9 @@ if (!description) {
   --captions      burn correct captions per beat (python3+Pillow required)
   --banner "a|b|c"  end-card overlay, up to 3 lines (implies --captions)
   --music         mood music bed ducked under the VO (Google Lyria, ~$0.04)
+  --audio MODE    soundtrack source: off (default) | native. "native" lets the
+                  video model score its own clips (foley/ambience synced to the
+                  action); free on seedance 2.0. Conflicts with --music.
   --model slug    video model (default ${DEFAULT_VIDEO_MODEL})
   --resolution R  ${Object.keys(RES_TIERS).join(" / ")} (default ${DEFAULT_RESOLUTION}) — cost scales with pixel count
   --ref [label=]path|url
@@ -125,6 +133,17 @@ if (!description) {
                   --ref mascot=./cow.png. Local files inlined; images only.
   --beats N       override beat count (debug)
   --force-budget  allow estimates above the $${MAX_BUDGET_USD.toFixed(2)} cap`);
+  process.exit(1);
+}
+
+if (!["off", "native"].includes(AUDIO_MODE)) {
+  console.error(`unknown --audio "${AUDIO_MODE}" — expected: off, native`);
+  process.exit(1);
+}
+// Two soundtracks fighting for the same track is never what anyone wants, and
+// silently dropping one would hide real spend. Make the user choose.
+if (AUDIO_NATIVE && WANT_MUSIC) {
+  console.error(`--audio native and --music both provide the soundtrack — pick one.\n  --audio native : the video model scores its own clips (foley synced to the action)\n  --music        : a separate Lyria bed laid over silent clips`);
   process.exit(1);
 }
 
@@ -170,6 +189,12 @@ async function ffmpeg(args: string[]): Promise<void> {
   const p = Bun.spawn({ cmd: [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", ...args], stdout: "ignore", stderr: "pipe" });
   const err = await new Response(p.stderr).text();
   if ((await p.exited) !== 0) throw new Fail(`ffmpeg failed: ${err.trim().split("\n").slice(-3).join(" | ")}`);
+}
+async function hasAudioStream(file: string): Promise<boolean> {
+  const p = Bun.spawn({ cmd: [FFPROBE, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file], stdout: "pipe", stderr: "ignore" });
+  const out = await new Response(p.stdout).text();
+  await p.exited;
+  return out.trim().length > 0;
 }
 async function ffprobeDuration(file: string): Promise<number> {
   const p = Bun.spawn({ cmd: [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], stdout: "pipe", stderr: "ignore" });
@@ -422,7 +447,7 @@ Council drafts:
 ${drafts.map((d) => `--- ${d.persona} ---\n${JSON.stringify(d.draft).slice(0, 8000)}`).join("\n")}
 
 Merge into the single best beat sheet: keep the retention draft's hook energy, the sales draft's persuasion and CTA, the cinematic draft's shot craft. Return ONLY JSON {"beats":[{"title":"...","visual":"...","vo":"..."}]} with EXACTLY ${n} beats.${NO_TEXT ? ` CRITICAL: visuals must contain absolutely NO text of any kind — no signs, banners, posters, title cards, captions, logos, or readable screens. Never ask for words to appear on screen. If a laptop/phone appears, describe it at an oblique angle, out of focus, or as a soft glow so no UI text is visible. Anything the ad needs to SAY goes in the "vo" line instead.` : ""}${REF_BRIEF ? ` The reference images listed above are attached to every clip request, so the model can SEE them. Each "visual" MUST point at them by their exact noun phrase ("the flat hand-drawn 2D cow mascot from the reference images") and state which attributes to hold (colour, label artwork, linework, proportions). Describe the new setting, camera and motion AROUND those fixed subjects — never redescribe their appearance in words that could contradict the reference. Refer to them descriptively, never by number ("reference image 3" means nothing to the model).` : ""} Each "visual" must be a self-contained 60-100 word text-to-video prompt with NO references to other beats ("same as before" is forbidden), covering these slots in this order:
-  Style/genre · Subject and its motion arc across the clip · Camera (a specific move: locked-off, slow push-in, orbit, whip-pan) · Lighting and mood · Colour palette (name the actual colours) · Ends on (the final frame this beat should settle to)
+  Style/genre · Subject and its motion arc across the clip · Camera (a specific move: locked-off, slow push-in, orbit, whip-pan) · Lighting and mood · Colour palette (name the actual colours) · Ends on (the final frame this beat should settle to)${AUDIO_NATIVE ? `\nThen end each "visual" with an "Audio:" clause — the model scores the clip itself, so specify diegetic sound locked to what happens on screen (foley for each impact/pop/pour, ambience, and any musical texture).${WANT_VO ? ` Do NOT write dialogue or narration there — the voiceover is recorded separately and mixed on top; ask only for foley, ambience and music.` : ""}` : ""}
 Repeat the exact same main-character and visual-style descriptor phrases verbatim in every beat so clips generated independently stay consistent. No markdown.`;
 
   logRaw(`judge prompt:\n${judgeUser}`);
@@ -543,6 +568,7 @@ type ModelMeta = {
   aspects?: string[];
   passthrough: string[];
   refs?: boolean;
+  audio?: boolean;
 };
 
 // No dedicated capability field exists for input_references — OpenRouter's own
@@ -564,11 +590,27 @@ async function fetchModelMeta(): Promise<ModelMeta> {
       aspects: m?.supported_aspect_ratios ?? undefined,
       passthrough: m?.allowed_passthrough_parameters ?? [],
       refs: m ? supportsRefs(String(m.description ?? "")) : undefined,
+      audio: m?.generate_audio ?? undefined,
     };
-    const tok = ["video_tokens", "video_tokens_without_audio"].map((k) => parseFloat(skus[k])).filter((x) => x > 0);
-    if (tok.length) return { ...base, perToken: Math.max(...tok) };
-    const sec = Object.entries(skus).filter(([k]) => k.includes("duration_seconds")).map(([, v]) => parseFloat(v as string)).filter((x) => x > 0);
-    if (sec.length) return { ...base, perSec: Math.max(...sec) };
+    // With audio off, the without_audio sku IS the rate we will be billed, so
+    // quoting it stays displayed >= actual while dropping a misleading 2x
+    // over-quote on models that really do surcharge audio (seedance 1.5 pro).
+    // With audio on, fall back to the priciest sku as the upper bound.
+    const pick = (keys: string[], quiet: RegExp) => {
+      const vals = keys.map((k) => [k, parseFloat(skus[k])] as const).filter(([, v]) => v > 0);
+      if (!vals.length) return undefined;
+      // max, not min, within the group: quiet skus still vary by resolution
+      // (veo prices 4k-without-audio at 2x its base), so min could underquote.
+      // Models with no explicit without_audio sku (kling) fall back to the
+      // priciest sku overall — an over-quote, which stays on the safe side.
+      const quietVals = vals.filter(([k]) => quiet.test(k)).map(([, v]) => v);
+      if (!AUDIO_NATIVE && quietVals.length) return Math.max(...quietVals);
+      return Math.max(...vals.map(([, v]) => v));
+    };
+    const perToken = pick(["video_tokens", "video_tokens_without_audio"], /without_audio/);
+    if (perToken) return { ...base, perToken };
+    const perSec = pick(Object.keys(skus).filter((k) => k.includes("duration_seconds")), /without_audio/);
+    if (perSec) return { ...base, perSec };
     return base;
   } catch {}
   return { perSec: FALLBACK_RATE_UPPER, passthrough: [] };
@@ -595,6 +637,9 @@ async function preflightModel(aspect: string): Promise<void> {
   if (aspects?.length && !aspects.includes(aspect)) {
     throw new Fail(`${VIDEO_MODEL} does not support ${aspect} — supported: ${aspects.join(", ")}`);
   }
+  if (AUDIO_NATIVE && MODEL_META.audio === false) {
+    throw new Fail(`${VIDEO_MODEL} cannot generate audio — drop --audio native, or use --music for a separate bed`);
+  }
   if (REFS.length) {
     if (MODEL_META.refs === false) {
       throw new Fail(`${VIDEO_MODEL} does not accept reference images — use bytedance/seedance-2.0 (default), seedance-2.0-fast, alibaba/wan-2.7, or minimax/hailuo-2.3`);
@@ -603,7 +648,7 @@ async function preflightModel(aspect: string): Promise<void> {
     const inlined = REF_PARTS.filter((r) => r.image_url.url.startsWith("data:")).length;
     log(`refs: ${REF_PARTS.length} reference image(s), ${inlined} inlined as data URIs`);
   }
-  log(`model: ${VIDEO_MODEL} @ ${API_RESOLUTION} ${aspect} (passthrough: ${MODEL_META.passthrough.join(", ") || "none"})`);
+  log(`model: ${VIDEO_MODEL} @ ${API_RESOLUTION} ${aspect}, audio ${AUDIO_NATIVE ? "native" : "off"} (passthrough: ${MODEL_META.passthrough.join(", ") || "none"})`);
 }
 
 async function costGate(script: any): Promise<void> {
@@ -614,7 +659,7 @@ async function costGate(script: any): Promise<void> {
   const total = script.beats.reduce((sum: number, b: any) => sum + beatCost(b.seconds), 0);
   const worstRetry = Math.max(...script.beats.map((b: any) => beatCost(b.seconds)));
   const basis = pricing.perToken ? `token-priced, est. at 24fps ${w}x${h}` : `$${(pricing.perSec ?? FALLBACK_RATE_UPPER).toFixed(3)}/s upper bound`;
-  console.log(`\nCost estimate — ${VIDEO_MODEL} @ ${script.resolution} ${script.aspect_ratio} (${w}x${h}), audio off (${basis}):\n${lines.join("\n")}\n  total upper bound: $${total.toFixed(2)}\n  (a failed clip is resubmitted once — each retry can add up to $${worstRetry.toFixed(2)})\n`);
+  console.log(`\nCost estimate — ${VIDEO_MODEL} @ ${script.resolution} ${script.aspect_ratio} (${w}x${h}), audio ${AUDIO_NATIVE ? "native" : "off"} (${basis}):\n${lines.join("\n")}\n  total upper bound: $${total.toFixed(2)}\n  (a failed clip is resubmitted once — each retry can add up to $${worstRetry.toFixed(2)})\n`);
   if (total > MAX_BUDGET_USD && !FORCE_BUDGET) {
     throw new Fail(`estimate $${total.toFixed(2)} exceeds the $${MAX_BUDGET_USD.toFixed(2)} cap — lower the duration or pass --force-budget`);
   }
@@ -643,7 +688,7 @@ async function generateClipReal(beat: any, total: number, aspect: string): Promi
     const refs = REF_PARTS.length ? { input_references: REF_PARTS } : {};
     const res = await orFetch("/videos", {
       method: "POST",
-      body: JSON.stringify({ model: VIDEO_MODEL, prompt: beat.visual, duration: beat.seconds, aspect_ratio: aspect, resolution: API_RESOLUTION, generate_audio: false, ...refs, ...noText }),
+      body: JSON.stringify({ model: VIDEO_MODEL, prompt: beat.visual, duration: beat.seconds, aspect_ratio: aspect, resolution: API_RESOLUTION, generate_audio: AUDIO_NATIVE, ...refs, ...noText }),
     });
     if (res.status !== 202 && !res.ok) {
       const detail = (await res.text()).slice(0, 500);
@@ -714,13 +759,25 @@ async function generateClipMock(beat: any, total: number, aspect: string): Promi
 async function stitch(script: any, clipPaths: string[]): Promise<string> {
   const [w, h] = dims(script.aspect_ratio, script.resolution);
   const normPaths: string[] = [];
+  const vf = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`;
+  const vEnc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", "24"];
   for (const [i, clip] of clipPaths.entries()) {
     const norm = clip.replace(/\.mp4$/, ".norm.mp4");
-    await ffmpeg([
-      "-i", clip,
-      "-vf", `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`,
-      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", "24", "-an", norm,
-    ]);
+    if (!AUDIO_NATIVE) {
+      await ffmpeg(["-i", clip, "-vf", vf, ...vEnc, "-an", norm]);
+    } else if (await hasAudioStream(clip)) {
+      // Uniform codec/rate/layout across clips — the concat demuxer copies
+      // streams, so a mismatch here surfaces as garbled audio after the join.
+      await ffmpeg(["-i", clip, "-vf", vf, ...vEnc, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", norm]);
+    } else {
+      // A silent beat still needs a matching track, or concat drops audio from
+      // that point on. Mock clips and audio-less retries land here.
+      log(`stitch: beat ${i + 1} came back silent — padding with a silent track`);
+      await ffmpeg([
+        "-i", clip, "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-vf", vf, ...vEnc, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", norm,
+      ]);
+    }
     normPaths.push(norm);
     log(`normalized beat ${i + 1}/${clipPaths.length}`);
   }
@@ -799,8 +856,19 @@ async function addVoiceover(script: any, videoIn: string): Promise<string> {
   await Bun.write(`${runDir}/vo-concat.txt`, segs.map((s) => `file '${s.replace(/'/g, `'\\''`)}'`).join("\n") + "\n");
   await ffmpeg(["-f", "concat", "-safe", "0", "-i", `${runDir}/vo-concat.txt`, "-af", "loudnorm=I=-16:TP=-1.5", "-ar", "48000", `${runDir}/vo.m4a`]);
   const out = `${runDir}/final-vo.mp4`;
-  await ffmpeg(["-i", videoIn, "-i", `${runDir}/vo.m4a`, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", out]);
-  log(`vo: mixed → final-vo.mp4`);
+  if (AUDIO_NATIVE && (await hasAudioStream(videoIn))) {
+    // Keep the model's foley/ambience, ducked under the narration — mapping the
+    // VO alone would silently throw away the audio we just paid to generate.
+    await ffmpeg([
+      "-i", videoIn, "-i", `${runDir}/vo.m4a`, "-filter_complex",
+      `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.45[amb];[1:a]asplit=2[vo1][vo2];[amb][vo2]sidechaincompress=threshold=0.03:ratio=8:attack=80:release=500[ambd];[vo1][ambd]amix=inputs=2:duration=first:normalize=0[aout]`,
+      "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out,
+    ]);
+    log(`vo: mixed over ducked native audio → final-vo.mp4`);
+  } else {
+    await ffmpeg(["-i", videoIn, "-i", `${runDir}/vo.m4a`, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", out]);
+    log(`vo: mixed → final-vo.mp4`);
+  }
   return out;
 }
 
