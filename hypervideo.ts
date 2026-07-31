@@ -672,9 +672,34 @@ async function costGate(script: any): Promise<void> {
 }
 
 let spentUSD = 0;
+
+// Providers reject finished jobs at an output-moderation stage, minutes after a
+// 202. The reason only ever arrives in the terminal poll body, so it has to be
+// surfaced — otherwise a policy block is indistinguishable from a timeout.
+function moderationHint(err: string): string {
+  if (!/copyright|sensitive|moderat|policy|violat|blocked|nsfw|infring/i.test(err)) return "";
+  const lines = [
+    "\n  This is the provider's content filter rejecting its own output, not a bug in the request",
+    "  (both attempts were accepted, generated, then blocked). It is stochastic — the same prompt",
+    "  can pass on a re-run. Failed jobs are not billed.",
+  ];
+  if (/audio|music|copyright/i.test(err) && AUDIO_NATIVE) {
+    lines.push(
+      "  The audio filter trips on named music genres. Edit the `Audio:` clause in beats.json to ask",
+      "  only for foley (clinks, pours, whooshes) with no melody/genre/tempo, or drop --audio native",
+      "  and use --music for the bed instead.",
+    );
+  }
+  if (/sensitive|video/i.test(err)) {
+    lines.push("  The video filter trips on real brands and logos — try fewer --ref images, or a plainer product shot.");
+  }
+  return lines.join("\n");
+}
+
 async function generateClipReal(beat: any, total: number, aspect: string): Promise<string> {
   const tag = `beat ${beat.id}/${total}`;
   const out = `${clipsDir}/beat-${String(beat.id).padStart(2, "0")}.mp4`;
+  let lastError = "";
   for (let attempt = 0; attempt <= 1; attempt++) {
     // negative_prompt is a per-model passthrough (kling yes, seedance no — its
     // allowlist is watermark/req_key). Sending it where unsupported 400s the job,
@@ -727,13 +752,15 @@ async function generateClipReal(beat: any, total: number, aspect: string): Promi
       }
       if (["failed", "cancelled", "expired"].includes(status)) {
         logRaw(`${tag} terminal: ${JSON.stringify(state).slice(0, 800)}`);
+        lastError = String(state.error ?? state.error_message ?? status);
+        log(`${tag} ${status}: ${lastError}`);
         break;
       }
       log(`${tag} polling (${status}, ${elapsed}s)`);
     }
     if (attempt === 0) log(`${tag} ${status === "pending" || status === "in_progress" ? "timed out" : status} — retry 1/1`);
   }
-  throw new Fail(`${tag} failed after 1 retry`);
+  throw new Fail(`${tag} failed after 1 retry${lastError ? ` — ${lastError}` : ""}${moderationHint(lastError)}`);
 }
 
 async function generateClipMock(beat: any, total: number, aspect: string): Promise<string> {
