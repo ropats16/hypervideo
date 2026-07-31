@@ -18,6 +18,7 @@ const DEFAULT_ASPECT = "9:16";
 const FALLBACK_RATE_UPPER = 0.126; // $/s, kling audio-on sku — conservative upper bound
 const MAX_BUDGET_USD = 6.0; // a 30s 720p seedance-2.0 run is ~$4.54; leaves retry headroom
 const POLL_MS = 15_000;
+const MODERATION_ATTEMPTS = 4; // output-moderation blocks are unbilled and stochastic — resubmit costs only time
 const CLIP_TIMEOUT_MS = 15 * 60_000;
 
 // [w,h] per aspect ratio at each resolution tier. Token-billed models (seedance)
@@ -659,7 +660,7 @@ async function costGate(script: any): Promise<void> {
   const total = script.beats.reduce((sum: number, b: any) => sum + beatCost(b.seconds), 0);
   const worstRetry = Math.max(...script.beats.map((b: any) => beatCost(b.seconds)));
   const basis = pricing.perToken ? `token-priced, est. at 24fps ${w}x${h}` : `$${(pricing.perSec ?? FALLBACK_RATE_UPPER).toFixed(3)}/s upper bound`;
-  console.log(`\nCost estimate — ${VIDEO_MODEL} @ ${script.resolution} ${script.aspect_ratio} (${w}x${h}), audio ${AUDIO_NATIVE ? "native" : "off"} (${basis}):\n${lines.join("\n")}\n  total upper bound: $${total.toFixed(2)}\n  (a failed clip is resubmitted once — each retry can add up to $${worstRetry.toFixed(2)})\n`);
+  console.log(`\nCost estimate — ${VIDEO_MODEL} @ ${script.resolution} ${script.aspect_ratio} (${w}x${h}), audio ${AUDIO_NATIVE ? "native" : "off"} (${basis}):\n${lines.join("\n")}\n  total upper bound: $${total.toFixed(2)}\n  (a failed clip is resubmitted once — each retry can add up to $${worstRetry.toFixed(2)};\n   content-filter blocks are resubmitted up to ${MODERATION_ATTEMPTS - 1} more times and bill nothing)\n`);
   if (total > MAX_BUDGET_USD && !FORCE_BUDGET) {
     throw new Fail(`estimate $${total.toFixed(2)} exceeds the $${MAX_BUDGET_USD.toFixed(2)} cap — lower the duration or pass --force-budget`);
   }
@@ -672,10 +673,37 @@ async function costGate(script: any): Promise<void> {
 }
 
 let spentUSD = 0;
+
+// Providers reject finished jobs at an output-moderation stage, minutes after a
+// 202. The reason only ever arrives in the terminal poll body, so it has to be
+// surfaced — otherwise a policy block is indistinguishable from a timeout.
+const isModerationBlock = (err: string) => /copyright|sensitive|moderat|policy|violat|blocked|nsfw|infring/i.test(err);
+
+function moderationHint(err: string): string {
+  if (!isModerationBlock(err)) return "";
+  return [
+    "\n  The provider's filter rejected its own finished output — the request was accepted and rendered",
+    "  before being blocked, and blocked jobs carry no usage.cost, so this was not billed.",
+    "",
+    "  It is stochastic, and measurably so: one prompt measured here passed 2 of 3 identical submissions,",
+    "  failing once on the video filter. Audio mode is not the discriminator — the same prompt was blocked",
+    "  with audio off and passed with --audio native. So a resubmit is the fix, and this run already made",
+    `  ${MODERATION_ATTEMPTS} of them.`,
+    "",
+    "  Past that, treat the prompt as the trigger rather than the flags: soften whatever is most literal",
+    "  about real packaging, logos or people, and re-run. Editing beats.json and re-running skips the",
+    "  council spend.",
+  ].join("\n");
+}
+
 async function generateClipReal(beat: any, total: number, aspect: string): Promise<string> {
   const tag = `beat ${beat.id}/${total}`;
   const out = `${clipsDir}/beat-${String(beat.id).padStart(2, "0")}.mp4`;
-  for (let attempt = 0; attempt <= 1; attempt++) {
+  let lastError = "";
+  // A moderation block bills nothing and is stochastic, so resubmitting costs
+  // only wall time — worth more than one shot. Everything else keeps the single
+  // retry, since a submit error or timeout can still bill.
+  for (let attempt = 0; attempt < (isModerationBlock(lastError) ? MODERATION_ATTEMPTS : 2); attempt++) {
     // negative_prompt is a per-model passthrough (kling yes, seedance no — its
     // allowlist is watermark/req_key). Sending it where unsupported 400s the job,
     // so gate on the live allowlist; elsewhere --no-text rides the prompt alone.
@@ -727,13 +755,19 @@ async function generateClipReal(beat: any, total: number, aspect: string): Promi
       }
       if (["failed", "cancelled", "expired"].includes(status)) {
         logRaw(`${tag} terminal: ${JSON.stringify(state).slice(0, 800)}`);
+        lastError = String(state.error ?? state.error_message ?? status);
+        log(`${tag} ${status}: ${lastError}`);
         break;
       }
       log(`${tag} polling (${status}, ${elapsed}s)`);
     }
-    if (attempt === 0) log(`${tag} ${status === "pending" || status === "in_progress" ? "timed out" : status} — retry 1/1`);
+    const budget = isModerationBlock(lastError) ? MODERATION_ATTEMPTS : 2;
+    if (attempt < budget - 1) {
+      log(`${tag} ${status === "pending" || status === "in_progress" ? "timed out" : status} — retry ${attempt + 1}/${budget - 1}${isModerationBlock(lastError) ? " (moderation block, unbilled)" : ""}`);
+    }
   }
-  throw new Fail(`${tag} failed after 1 retry`);
+  const tries = isModerationBlock(lastError) ? MODERATION_ATTEMPTS : 2;
+  throw new Fail(`${tag} failed after ${tries} attempts${lastError ? ` — ${lastError}` : ""}${moderationHint(lastError)}`);
 }
 
 async function generateClipMock(beat: any, total: number, aspect: string): Promise<string> {

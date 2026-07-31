@@ -95,6 +95,20 @@ Pick `native` when sound must hit the action — a pour, an impact, a stop-motio
 
 Audio is validated against the model's live `generate_audio` field before any spend, and the cost estimate reprices for the mode: models with an explicit `without_audio` SKU are quoted at that rate when audio is off (Seedance 1.5 Pro drops from $1.56 to $0.78 per 30s). Models without one, like Kling, keep the conservative priciest-SKU quote.
 
+## When a clip fails
+
+Providers accept a job (`202`), generate it, and *then* run their own filter over the result — so a rejection arrives minutes later, on the terminal poll. The provider's reason is printed inline:
+
+```
+beat 1/1 failed: The request failed because the output audio may be related to copyright restrictions.
+```
+
+These blocks carry no `usage.cost`, so they are **not billed**, and they are **stochastic** — measurably so. Submitting one prompt three times at 480p/4s produced two completions and one block; the block landed on the run with audio *off*, while both runs with `--audio native` passed. So the flags are not the discriminator, and a resubmit is the cheapest fix: content-filter failures are retried up to 4 times automatically, costing only wall time.
+
+The two filters seen in the wild — `output video may contain sensitive information` and `output audio may be related to copyright restrictions` — both screen the *rendered result*, not your request. Prompt vocabulary is not what's being checked, so there is no list of words to avoid.
+
+If a beat still fails after the retries, treat the prompt as the trigger rather than the flags: soften whatever is most literal about real packaging, logos, or people. Edit that beat in `beats.json` and re-run to skip the council spend.
+
 ## Money safety
 
 Real runs print a per-beat cost estimate **before anything is spent** and require a `y` confirm. Estimates use the model's priciest published rate (fetched live from OpenRouter, token-formula-aware for ByteDance models) so displayed ≥ actual. Runs estimated over **$6.00** are blocked unless you pass `--force-budget`. Actual billed cost (`usage.cost`) is reported in the summary. `--mock` renders labeled placeholder clips locally so the whole pipeline — including finishing — is testable for pennies.
