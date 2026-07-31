@@ -103,12 +103,11 @@ Providers accept a job (`202`), generate it, and *then* run their own filter ove
 beat 1/1 failed: The request failed because the output audio may be related to copyright restrictions.
 ```
 
-These blocks are **stochastic** — the same prompt often passes on a re-run — and failed jobs carry no `usage.cost`, so they are not billed. Two filters bite most often:
+These blocks carry no `usage.cost`, so they are **not billed**, and they are **stochastic** — measurably so. Submitting one prompt three times at 480p/4s produced two completions and one block; the block landed on the run with audio *off*, while both runs with `--audio native` passed. So the flags are not the discriminator, and a resubmit is the cheapest fix: content-filter failures are retried up to 4 times automatically, costing only wall time.
 
-- **Audio / copyright**, which screens the *generated* track and therefore can only fire under `--audio native` — with audio off there is nothing to screen. Asking for scored music ("groovy summer pop with a bouncy bassline") makes the model synthesise a melody, and melodies get matched against copyrighted material; the vocabulary of your prompt is not what's being checked. Ask only for foley — clinks, pours, whooshes, no genre or tempo — or use `--music`, where Lyria makes the bed and never meets this filter.
-- **Video / sensitive**, which screens the rendered frames. Re-running is the first thing to try.
+The two filters seen in the wild — `output video may contain sensitive information` and `output audio may be related to copyright restrictions` — both screen the *rendered result*, not your request. Prompt vocabulary is not what's being checked, so there is no list of words to avoid.
 
-Edit the offending clause in `beats.json` and re-run rather than re-rolling the whole script.
+If a beat still fails after the retries, treat the prompt as the trigger rather than the flags: soften whatever is most literal about real packaging, logos, or people. Edit that beat in `beats.json` and re-run to skip the council spend.
 
 ## Money safety
 
