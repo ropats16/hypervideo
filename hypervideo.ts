@@ -310,6 +310,44 @@ async function buildBrief() {
   return brief;
 }
 
+// ---------- script rendering ----------
+// Console-only: full drafts are already on disk as council-*.json / beats.json.
+// This is the at-a-glance read of what the council actually wrote, so a bad
+// script is visible before the cost gate rather than after the spend.
+function wrapText(s: string, indent: string, width = 74): string {
+  const lines: string[] = [];
+  let cur = "";
+  for (const w of String(s).replace(/\s+/g, " ").trim().split(" ")) {
+    if (cur && cur.length + w.length + 1 > width) { lines.push(cur); cur = w; }
+    else cur = cur ? `${cur} ${w}` : w;
+  }
+  if (cur) lines.push(cur);
+  return lines.join("\n" + indent);
+}
+
+function printDrafts(drafts: any[]) {
+  console.log(`\n──── council drafts ────`);
+  for (const d of drafts) {
+    const model = PERSONAS.find((p) => p.name === d.persona)?.model ?? COUNCIL_MODEL;
+    console.log(`\n  [${d.persona}] ${model}`);
+    (d.draft?.beats ?? []).forEach((b: any, i: number) => {
+      console.log(`    ${i + 1}. ${String(b?.title ?? "").trim()}`);
+      if (b?.vo) console.log(`       vo: ${wrapText(b.vo, "           ")}`);
+    });
+  }
+  console.log("");
+}
+
+function printScript(script: any) {
+  console.log(`\n──── beat sheet — ${script.beats.length} beats, ${script.duration}s ────`);
+  for (const b of script.beats) {
+    console.log(`\n  beat ${b.id} · ${b.seconds}s · ${b.title}`);
+    if (b.vo) console.log(`     vo     : ${wrapText(b.vo, "              ")}`);
+    if (b.visual) console.log(`     visual : ${wrapText(b.visual, "              ")}`);
+  }
+  console.log("");
+}
+
 // ---------- step 3: prompt council + judge ----------
 const PERSONAS = [
   { name: "retention", model: "moonshotai/kimi-k3", system: "You are a Retention Engineer for short-form video, thinking like a MrBeast editor: obsess over the first-3-seconds hook, pattern interrupts every ~8 seconds, open loops and cliffhangers that stop the scroll." },
@@ -339,6 +377,7 @@ Draft a beat sheet. Return ONLY JSON: {"beats":[{"title":"...","visual":"...","v
   const drafts = settled.filter((s) => s.status === "fulfilled").map((s: any) => s.value);
   settled.filter((s) => s.status === "rejected").forEach((s: any) => log(`council: persona failed — ${s.reason?.message ?? s.reason}`));
   if (drafts.length < 2) throw new Fail("fewer than 2 council drafts succeeded — cannot judge; retry the run");
+  printDrafts(drafts); // after the barrier so the three read side by side, not interleaved
   return drafts;
 }
 
@@ -380,6 +419,7 @@ Merge into the single best beat sheet: keep the retention draft's hook energy, t
   const script = { duration: cursor, aspect_ratio: brief.aspectRatio, resolution: RESOLUTION, model: VIDEO_MODEL, beats: finalBeats };
   await Bun.write(`${runDir}/beats.json`, JSON.stringify(script, null, 2));
   log(`judge: beat sheet locked — ${finalBeats.length} beats, ${cursor}s total → beats.json`);
+  printScript(script); // printed before the cost gate, so a bad script can be aborted with 'n'
   return script;
 }
 

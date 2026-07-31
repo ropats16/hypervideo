@@ -37,6 +37,8 @@ cp .env.example .env    # paste your OpenRouter key
 
 Every run writes to `out/<slug>/`: `brief.json`, the three council drafts, `beats.json`, raw + normalized clips, and each finishing stage (`final.mp4` → `final-vo.mp4` → `final-captioned.mp4` → `final-music.mp4`).
 
+All three council drafts and the merged beat sheet are printed to the terminal as they're produced — both land **before** the cost gate, so a script that has gone wrong can be killed with `n` instead of discovered after the spend.
+
 ## Reference images
 
 Shots are generated independently and in parallel, so nothing inherently ties them to *your* product or character. `--ref` fixes that — the images ride along with every clip request as `input_references`, and the judge is instructed to anchor each beat's visual to them rather than redescribing the subject.
